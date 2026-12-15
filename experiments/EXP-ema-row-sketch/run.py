@@ -24,24 +24,28 @@ import sys
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
-BENCHMARK_SETTINGS = HERE / "benchmark-settings.json"
+BASELINE = HERE.parent / "BL-sketchboost-helena-otto" / "artifacts" / "review"
 DATA_DIR = ROOT / "sketchboost-paper" / "data" / "processed"
 DATASETS = ("helena", "otto")
 HISTORY_MODES = ("unsigned", "signed")
 
 
 def make_plan(dataset, history_mode, data_dir, trajectory="ema"):
-    settings = json.loads(BENCHMARK_SETTINGS.read_text())[dataset]
+    baseline_dir = BASELINE / dataset
+    baseline = json.loads((baseline_dir / "plan.json").read_text())
+    summary = baseline_dir / "summary.json"
+    settings = json.loads(summary.read_text())["selected_params"]
+    info = baseline["data_info"]
     return {
         "dataset": dataset,
         "trajectory": trajectory,
-        "features": str(data_dir / settings["features"]),
-        "target": str(data_dir / settings["target"]),
-        "baseline_settings": str(BENCHMARK_SETTINGS.relative_to(ROOT)),
+        "features": str(data_dir / info["data"]),
+        "target": str(data_dir / info["target"]),
+        "baseline_settings": str(summary.relative_to(ROOT)),
         "test_size_reserved": 0.2,
         "model": {
             "loss": "crossentropy",
-            "lr": settings["learning_rate"],
+            "lr": baseline["evaluation_schedule"]["lr"],
             "max_depth": settings["max_depth"],
             "lambda_l2": settings["lambda_l2"],
             "min_data_in_leaf": settings["min_data_in_leaf"],
@@ -57,7 +61,7 @@ def make_plan(dataset, history_mode, data_dir, trajectory="ema"):
             "sketch_method": "topk",
             "weight_transform": "sigmoidal",
             "history_subsample": 0.5,
-            "sketch_outputs": settings["outputs"],
+            "sketch_outputs": info["nout"],
             "scheduler_modes": history_mode,
             "stabilization_threshold": 1.0,
             "smoothing_alpha": 0.9,

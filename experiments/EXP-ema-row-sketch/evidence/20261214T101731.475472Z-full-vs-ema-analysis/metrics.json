@@ -7,7 +7,7 @@
           "dataset": "helena",
           "features": "sketchboost-paper/data/processed/helena/feats.pkl",
           "target": "sketchboost-paper/data/processed/helena/target.pkl",
-          "baseline_settings": "experiments/EXP-ema-row-sketch/benchmark-settings.json",
+          "baseline_settings": "experiments/BL-sketchboost-helena-otto/artifacts/review/helena/summary.json",
           "test_size_reserved": 0.2,
           "model": {
             "loss": "crossentropy",
@@ -2731,7 +2731,7 @@
           "trajectory": "full",
           "features": "sketchboost-paper/data/processed/helena/feats.pkl",
           "target": "sketchboost-paper/data/processed/helena/target.pkl",
-          "baseline_settings": "experiments/EXP-ema-row-sketch/benchmark-settings.json",
+          "baseline_settings": "experiments/BL-sketchboost-helena-otto/artifacts/review/helena/summary.json",
           "test_size_reserved": 0.2,
           "model": {
             "loss": "crossentropy",
@@ -11165,7 +11165,7 @@
           "dataset": "helena",
           "features": "sketchboost-paper/data/processed/helena/feats.pkl",
           "target": "sketchboost-paper/data/processed/helena/target.pkl",
-          "baseline_settings": "experiments/EXP-ema-row-sketch/benchmark-settings.json",
+          "baseline_settings": "experiments/BL-sketchboost-helena-otto/artifacts/review/helena/summary.json",
           "test_size_reserved": 0.2,
           "model": {
             "loss": "crossentropy",
@@ -16613,7 +16613,7 @@
           "trajectory": "full",
           "features": "sketchboost-paper/data/processed/helena/feats.pkl",
           "target": "sketchboost-paper/data/processed/helena/target.pkl",
-          "baseline_settings": "experiments/EXP-ema-row-sketch/benchmark-settings.json",
+          "baseline_settings": "experiments/BL-sketchboost-helena-otto/artifacts/review/helena/summary.json",
           "test_size_reserved": 0.2,
           "model": {
             "loss": "crossentropy",
@@ -25047,7 +25047,7 @@
           "dataset": "otto",
           "features": "sketchboost-paper/data/processed/otto/feats.pkl",
           "target": "sketchboost-paper/data/processed/otto/target.pkl",
-          "baseline_settings": "experiments/EXP-ema-row-sketch/benchmark-settings.json",
+          "baseline_settings": "experiments/BL-sketchboost-helena-otto/artifacts/review/otto/summary.json",
           "test_size_reserved": 0.2,
           "model": {
             "loss": "crossentropy",
@@ -27111,7 +27111,7 @@
           "trajectory": "full",
           "features": "sketchboost-paper/data/processed/otto/feats.pkl",
           "target": "sketchboost-paper/data/processed/otto/target.pkl",
-          "baseline_settings": "experiments/EXP-ema-row-sketch/benchmark-settings.json",
+          "baseline_settings": "experiments/BL-sketchboost-helena-otto/artifacts/review/otto/summary.json",
           "test_size_reserved": 0.2,
           "model": {
             "loss": "crossentropy",
@@ -34696,7 +34696,7 @@
           "dataset": "otto",
           "features": "sketchboost-paper/data/processed/otto/feats.pkl",
           "target": "sketchboost-paper/data/processed/otto/target.pkl",
-          "baseline_settings": "experiments/EXP-ema-row-sketch/benchmark-settings.json",
+          "baseline_settings": "experiments/BL-sketchboost-helena-otto/artifacts/review/otto/summary.json",
           "test_size_reserved": 0.2,
           "model": {
             "loss": "crossentropy",
@@ -42637,7 +42637,7 @@
           "trajectory": "full",
           "features": "sketchboost-paper/data/processed/otto/feats.pkl",
           "target": "sketchboost-paper/data/processed/otto/target.pkl",
-          "baseline_settings": "experiments/EXP-ema-row-sketch/benchmark-settings.json",
+          "baseline_settings": "experiments/BL-sketchboost-helena-otto/artifacts/review/otto/summary.json",
           "test_size_reserved": 0.2,
           "model": {
             "loss": "crossentropy",
