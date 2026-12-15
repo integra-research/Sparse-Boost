@@ -1,13 +1,15 @@
 """Compare full and 50% history Top-K row search at each EMA boosting step.
 
-The fixed experiment trains Helena and Otto for 1,000 trees each with seed 42
-on the archived benchmark's development split. The two trees share the same
-ensemble state, outputs, features and full-row leaf estimates. EMA chooses
-which tree updates the ensemble. Each run saves its plan, per-step metrics,
-summary and plots in its own artifact directory.
+The fixed experiment trains Helena and Otto for 1,000 trees with seed 42 in
+each of the signed and unsigned history modes on the archived development split.
+The two trees share the same ensemble state, outputs, features and full-row
+leaf fitting. By default EMA decides which tree updates the ensemble. With
+--trajectory full the full tree always updates it, while EMA still evaluates
+and logs its decision. Each run saves its plan, per-step metrics, summary and
+plots in its own artifact directory.
 
-Run without arguments to inspect the two plans without loading data or CUDA.
-Use --execute to train both datasets, or --execute --dataset helena for one.
+Run without arguments to inspect all four plans without loading data or CUDA.
+Use --execute to train, with --dataset and --history-mode to select one run.
 """
 
 import argparse
@@ -22,25 +24,24 @@ import sys
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
-ARCHIVE = HERE.parent / "BL-sketchboost-helena-otto" / "artifacts" / "archived"
+BENCHMARK_SETTINGS = HERE / "benchmark-settings.json"
 DATA_DIR = ROOT / "sketchboost-paper" / "data" / "processed"
 DATASETS = ("helena", "otto")
+HISTORY_MODES = ("unsigned", "signed")
 
 
-def make_plan(dataset, data_dir):
-    baseline_dir = ARCHIVE / dataset
-    baseline = json.loads((baseline_dir / "plan.json").read_text())
-    settings = json.loads((baseline_dir / "summary.json").read_text())["selected_params"]
-    info = baseline["data_info"]
+def make_plan(dataset, history_mode, data_dir, trajectory="ema"):
+    settings = json.loads(BENCHMARK_SETTINGS.read_text())[dataset]
     return {
         "dataset": dataset,
-        "features": str(data_dir / info["data"]),
-        "target": str(data_dir / info["target"]),
-        "baseline_settings": str((baseline_dir / "summary.json").relative_to(ROOT)),
+        "trajectory": trajectory,
+        "features": str(data_dir / settings["features"]),
+        "target": str(data_dir / settings["target"]),
+        "baseline_settings": str(BENCHMARK_SETTINGS.relative_to(ROOT)),
         "test_size_reserved": 0.2,
         "model": {
             "loss": "crossentropy",
-            "lr": baseline["evaluation_schedule"]["lr"],
+            "lr": settings["learning_rate"],
             "max_depth": settings["max_depth"],
             "lambda_l2": settings["lambda_l2"],
             "min_data_in_leaf": settings["min_data_in_leaf"],
@@ -56,12 +57,10 @@ def make_plan(dataset, data_dir):
             "sketch_method": "topk",
             "weight_transform": "sigmoidal",
             "history_subsample": 0.5,
-            "sketch_outputs": info["nout"],
-            "scheduler_mode": "current",
+            "sketch_outputs": settings["outputs"],
+            "scheduler_modes": history_mode,
             "stabilization_threshold": 1.0,
-            "destabilization_threshold": 1.0,
             "smoothing_alpha": 0.9,
-            "min_warmup_rounds": 2,
         },
     }
 
@@ -90,9 +89,9 @@ class RowProbe:
 
 
 class PairedTreeBuilder:
-    """Wrap one training step while returning only the tree selected by EMA."""
+    """Measure both tree candidates and return the update for this trajectory."""
 
-    def __init__(self, builder, history, train, loss_at, summarize_risks, xp, record):
+    def __init__(self, builder, history, train, loss_at, summarize_risks, xp, record, trajectory):
         self.full_builder = copy(builder)
         self.full_builder.multioutput_sketch = None
         self.sketch_builder = copy(builder)
@@ -104,13 +103,16 @@ class PairedTreeBuilder:
         self.summarize_risks = summarize_risks
         self.xp = xp
         self.record = record
+        self.trajectory = trajectory
 
     def __call__(self, features, grad, hess, sample_weight=None, grad_fn=None, *validation):
         if sample_weight is not None:
             raise ValueError("This experiment expects unweighted benchmark rows")
         trace = self.history.scheduler_trace[-1]
-        use_sketch = trace["stable_regime"]
-        if use_sketch:
+        volatility = trace["scheduler_signal"]
+        sketch_allowed = trace["stable_regime"]
+        apply_sketch = self.trajectory == "ema" and sketch_allowed
+        if apply_sketch:
             self.probe.decision = self.history.make_decision(grad, hess)
         else:
             self.probe.decision = self.history.make_shadow_decision(grad, hess)
@@ -119,7 +121,7 @@ class PairedTreeBuilder:
         self.probe.records.clear()
         self.probe.control_timings.clear()
         args = (features, grad, hess, sample_weight, grad_fn)
-        if use_sketch:
+        if apply_sketch:
             sketch = self.sketch_builder.build_tree(*args, *validation)
             full = self.full_builder.build_tree(*args)
         else:
@@ -135,11 +137,13 @@ class PairedTreeBuilder:
             risk = max(1.0, risk)
         row = {
             "iteration": trace["iteration"],
-            "volatility": trace["volatility"],
+            "volatility": volatility,
             "stabilization_threshold": self.history.stabilization_threshold,
-            "scheduler_reason": trace["reason"],
-            "sketch_allowed": use_sketch,
-            "applied_tree": "sketch" if use_sketch else "full",
+            "scheduler_reason": (
+                "warmup_or_missing_observation" if volatility is None else "threshold_evaluated"
+            ),
+            "sketch_allowed": sketch_allowed,
+            "applied_tree": "sketch" if apply_sketch else "full",
             "status": "measured",
             "sketch_rows": int(self.probe.decision.row_indices.size),
             "loss_decrease_sketch": loss_before - self.loss_at(before + sketch[2]),
@@ -150,7 +154,7 @@ class PairedTreeBuilder:
             "split_regret_max": risks.maximum,
         }
         self.record(row)
-        return sketch if use_sketch else full
+        return sketch if apply_sketch else full
 
     def tree_gains(self, grad, hess, *predictions):
         params = self.full_builder.params
@@ -174,8 +178,12 @@ def summarize_rows(rows):
     import numpy as np
 
     groups = {"sketch": [], "full": [], "warmup_or_missing": []}
+    applied_counts = {"sketch": 0, "full": 0}
     for row in rows:
-        group = row["applied_tree"] if row["scheduler_reason"] == "threshold_evaluated" else "warmup_or_missing"
+        applied_counts[row["applied_tree"]] += 1
+        group = "warmup_or_missing"
+        if row["scheduler_reason"] == "threshold_evaluated":
+            group = "sketch" if row["sketch_allowed"] else "full"
         groups[group].append(loss_gap(row))
     result = {}
     for name, gaps in groups.items():
@@ -191,7 +199,7 @@ def summarize_rows(rows):
         gaps = {"sketch": [], "full": []}
         for row in rows[start:start + 100]:
             if row["scheduler_reason"] == "threshold_evaluated":
-                tree = row["applied_tree"]
+                tree = "sketch" if row["sketch_allowed"] else "full"
                 counts[tree] += 1
                 gaps[tree].append(loss_gap(row))
         stages.append({
@@ -203,6 +211,7 @@ def summarize_rows(rows):
         })
     return {
         "iterations": len(rows),
+        "applied_tree_counts": applied_counts,
         "coverage": len(groups["sketch"]) / evaluated if evaluated else None,
         "states": result,
         "both_states_observed": bool(groups["sketch"] and groups["full"]),
@@ -214,33 +223,52 @@ def write_plots(rows, threshold, output):
     import matplotlib
     matplotlib.use("Agg")
     import matplotlib.pyplot as plt
+    from matplotlib.ticker import FixedLocator, FormatStrFormatter
 
-    fig, axis = plt.subplots()
-    for tree in ("sketch", "full"):
+    # The first EMA ratio divides by epsilon because the prior EMA is still zero.
+    initial = next((row for row in rows if row["iteration"] == 2), None)
+    plot_rows = [row for row in rows if row is not initial]
+    initial_label = ""
+    if initial is not None and initial["volatility"] is not None:
+        initial_label = (f"Шаг 2 (вне шкалы) · волатильность {initial['volatility']:.3g}"
+                         f" · Δloss {loss_gap(initial):+.3g}")
+    volatility_ticks = [threshold * value for value in (0, 0.5, 0.75, 1, 2, 5, 10)]
+    volatility_label = "Волатильность EMA (лог. шкала выше порога)"
+
+    fig, axis = plt.subplots(figsize=(8, 4.7), layout="constrained")
+    for allowed, label in ((True, "разрешён"), (False, "запрещён")):
         observed = [
-            row for row in rows
-            if row["scheduler_reason"] == "threshold_evaluated" and row["applied_tree"] == tree
+            row for row in plot_rows
+            if row["scheduler_reason"] == "threshold_evaluated" and row["sketch_allowed"] == allowed
         ]
         if observed:
             axis.scatter([row["volatility"] for row in observed],
-                         [loss_gap(row) for row in observed], s=10, label=tree)
+                         [loss_gap(row) for row in observed], s=12, alpha=0.65, label=label)
     if axis.collections:
-        axis.legend(title="Дерево в ансамбле")
+        axis.legend(title="Скетчинг по решению EMA")
     axis.axvline(threshold, color="grey", linestyle="--")
     axis.axhline(0, color="grey", linewidth=1)
-    axis.set(xlabel="Волатильность EMA", ylabel="Разница в снижении loss (full − sketch)")
-    fig.savefig(output / "volatility-vs-loss.png", bbox_inches="tight")
+    axis.set_xscale("symlog", linthresh=threshold)
+    axis.xaxis.set_major_locator(FixedLocator(volatility_ticks))
+    axis.xaxis.set_major_formatter(FormatStrFormatter("%g"))
+    axis.set(xlabel=volatility_label, ylabel="Разница в снижении loss (full − sketch)")
+    axis.set_title(initial_label, loc="left", fontsize=10)
+    fig.savefig(output / "volatility-vs-loss.png", dpi=140)
     plt.close(fig)
 
-    fig, (upper, lower) = plt.subplots(2, 1, sharex=True)
+    fig, (upper, lower) = plt.subplots(2, 1, sharex=True, figsize=(8, 6), layout="constrained")
     iterations = [row["iteration"] for row in rows]
-    upper.plot(iterations, [row["volatility"] for row in rows])
+    upper.plot(iterations, [None if row is initial else row["volatility"] for row in rows])
     upper.axhline(threshold, color="grey", linestyle="--")
-    upper.set_ylabel("Волатильность EMA")
+    upper.set_yscale("symlog", linthresh=threshold)
+    upper.yaxis.set_major_locator(FixedLocator(volatility_ticks))
+    upper.yaxis.set_major_formatter(FormatStrFormatter("%g"))
+    upper.set_ylabel("Волатильность EMA\n(лог. шкала выше порога)")
+    upper.set_title(initial_label, loc="left", fontsize=10)
     lower.plot(iterations, [loss_gap(row) for row in rows])
     lower.axhline(0, color="grey", linewidth=1)
     lower.set(xlabel="Итерация", ylabel="Разница в снижении loss")
-    fig.savefig(output / "trajectory.png", bbox_inches="tight")
+    fig.savefig(output / "trajectory.png", dpi=140)
     plt.close(fig)
 
 
@@ -304,7 +332,8 @@ def run_dataset(plan, output, cp, source):
                         return float(self.metric(train["target"], probabilities))
 
                     builder.build_tree = PairedTreeBuilder(
-                        builder, self.multioutput_sketch, train, loss_at, summarize_split_risks, cp, record
+                        builder, self.multioutput_sketch, train, loss_at, summarize_split_risks, cp, record,
+                        trajectory=plan["trajectory"],
                     )
                     super()._fit(builder, build_info)
 
@@ -321,11 +350,17 @@ def run_dataset(plan, output, cp, source):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--dataset", choices=DATASETS)
+    parser.add_argument("--history-mode", choices=HISTORY_MODES)
+    parser.add_argument("--trajectory", choices=("ema", "full"), default="ema",
+                        help="Let EMA choose the ensemble update, or always use the full tree")
     parser.add_argument("--data-dir", type=Path, default=DATA_DIR, help="Local trusted benchmark data")
     parser.add_argument("--output-dir", type=Path, default=HERE / "artifacts")
     parser.add_argument("--execute", action="store_true", help="Run the GPU experiment")
     args = parser.parse_args()
-    plans = [make_plan(dataset, args.data_dir.resolve()) for dataset in ([args.dataset] if args.dataset else DATASETS)]
+    datasets = (args.dataset,) if args.dataset else DATASETS
+    modes = (args.history_mode,) if args.history_mode else HISTORY_MODES
+    plans = [make_plan(dataset, mode, args.data_dir.resolve(), args.trajectory)
+             for mode in modes for dataset in datasets]
     if not args.execute:
         print(json.dumps(plans, indent=2))
         return
@@ -351,8 +386,10 @@ def main():
     }
     args.output_dir.mkdir(parents=True, exist_ok=True)
     run_id = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S.%fZ")
+    trajectory_suffix = "-full" if args.trajectory == "full" else ""
     for plan in plans:
-        output = args.output_dir / f"{run_id}-{plan['dataset']}"
+        mode = plan["model"]["scheduler_modes"]
+        output = args.output_dir / f"{run_id}-{mode}-{plan['dataset']}{trajectory_suffix}"
         print(output, flush=True)
         run_dataset(plan, output, cp, source)
 

@@ -12,7 +12,8 @@ RUN = run_path(str(Path(__file__).with_name("run.py")))
 
 
 @pytest.mark.parametrize("allowed", [False, True])
-def test_pair_uses_one_state_and_returns_only_ema_choice(allowed):
+@pytest.mark.parametrize("trajectory", ["ema", "full"])
+def test_pair_uses_one_state_and_returns_trajectory_update(trajectory, allowed):
     calls = []
     recorded = []
     grad = np.array([[3.0], [-1.0]])
@@ -22,6 +23,8 @@ def test_pair_uses_one_state_and_returns_only_ema_choice(allowed):
     split_update = -lr * grad / 2
     full_update = np.full_like(grad, -lr * grad.sum() / 3)
     decision = SimpleNamespace(row_indices=np.array([0]), output_indices=np.array([0]))
+    apply_sketch = trajectory == "ema" and allowed
+    volatility = 0.5 if allowed else 1.5
 
     class Builder:
         params = {"lambda_l2": 1.0, "lr": lr}
@@ -39,18 +42,17 @@ def test_pair_uses_one_state_and_returns_only_ema_choice(allowed):
     class History:
         stabilization_threshold = 1.0
         scheduler_trace = [{
-            "iteration": 1,
-            "volatility": 0.5 if allowed else None,
+            "iteration": 2,
+            "scheduler_signal": volatility,
             "stable_regime": allowed,
-            "reason": "threshold_evaluated" if allowed else "warmup_or_missing_observation",
         }]
 
         def make_decision(self, g, h):
-            assert allowed
+            assert apply_sketch
             return decision
 
         def make_shadow_decision(self, g, h):
-            assert not allowed
+            assert not apply_sketch
             return decision
 
     def summarize(records):
@@ -59,15 +61,19 @@ def test_pair_uses_one_state_and_returns_only_ema_choice(allowed):
 
     loss_at = lambda raw: float(np.square(raw - 1).mean())
     builder = RUN["PairedTreeBuilder"](
-        Builder(), History(), {"ensemble": ensemble}, loss_at, summarize, np, recorded.append
+        Builder(), History(), {"ensemble": ensemble}, loss_at, summarize, np, recorded.append,
+        trajectory=trajectory,
     )
     result = builder(None, grad, hess, None, None, "validation")
-    applied, shadow = ("sketch", "full") if allowed else ("full", "sketch")
+    applied, shadow = ("sketch", "full") if apply_sketch else ("full", "sketch")
     assert result[0] == applied
     assert calls == [(applied, ("validation",)), (shadow, ())]
     assert len(recorded) == 1
     row = recorded[0]
     assert row["applied_tree"] == applied and row["sketch_rows"] == 1
+    assert row["sketch_allowed"] is allowed
+    assert row["volatility"] == volatility
+    assert row["scheduler_reason"] == "threshold_evaluated"
     assert row["loss_decrease_sketch"] == pytest.approx(loss_at(ensemble) - loss_at(split_update))
     assert row["loss_decrease_full"] == pytest.approx(loss_at(ensemble) - loss_at(full_update))
     assert row["tree_gain_sketch"] == pytest.approx((5 - 4 / 3) / 2)
@@ -76,18 +82,32 @@ def test_pair_uses_one_state_and_returns_only_ema_choice(allowed):
     assert not ensemble.any()
 
 
-def test_summary_separates_warmup_and_keeps_signed_loss_gap():
+def test_summary_groups_by_ema_even_when_all_updates_are_full():
     rows = [
-        {"scheduler_reason": reason, "applied_tree": tree, "loss_decrease_full": 0.03,
+        {"scheduler_reason": reason, "applied_tree": "full", "sketch_allowed": allowed,
+         "loss_decrease_full": 0.03,
          "loss_decrease_sketch": decrease}
-        for reason, tree, decrease in (
-            ("warmup_or_missing_observation", "full", 0.01),
-            ("threshold_evaluated", "full", 0.025),
-            ("threshold_evaluated", "sketch", 0.035),
+        for reason, allowed, decrease in (
+            ("warmup_or_missing_observation", False, 0.01),
+            ("threshold_evaluated", False, 0.025),
+            ("threshold_evaluated", True, 0.035),
         )
     ]
     summary = RUN["summarize_rows"](rows)
     assert summary["coverage"] == 0.5 and summary["both_states_observed"]
+    assert summary["applied_tree_counts"] == {"full": 3, "sketch": 0}
+    assert summary["stages"][0]["counts"] == {"full": 1, "sketch": 1}
     assert summary["states"]["full"]["median"] == pytest.approx(0.005)
     assert summary["states"]["sketch"]["median"] == pytest.approx(-0.005)
     assert summary["states"]["warmup_or_missing"]["count"] == 1
+
+
+@pytest.mark.parametrize("mode", ["unsigned", "signed"])
+def test_plan_selects_legacy_history_mode(mode):
+    plan = RUN["make_plan"]("helena", mode, RUN["DATA_DIR"])
+    assert plan["trajectory"] == "ema"
+    full_plan = RUN["make_plan"]("helena", mode, RUN["DATA_DIR"], trajectory="full")
+    assert full_plan == {**plan, "trajectory": "full"}
+    assert plan["model"]["scheduler_modes"] == mode
+    assert plan["model"]["stabilization_threshold"] == 1.0
+    assert plan["model"]["smoothing_alpha"] == 0.9
